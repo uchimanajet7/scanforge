@@ -4,6 +4,9 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import { fork, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { WEBMCP_TOOL_DEFINITIONS } from '../web/modules/webmcp/schemas.js';
 import {
@@ -123,6 +126,7 @@ function mockTools({
   mutateManifest,
   mutateChunk,
   failRelease = false,
+  encodeResult = value => value,
 } = {}) {
   const generationId = kind === 'generated-code' ? 'generation-test' : undefined;
   const artifact = {
@@ -148,7 +152,7 @@ function mockTools({
     manifest,
     async callTool(name, input) {
       calls.push({ name, input });
-      if (name === 'prepare-scanforge-export') return manifest;
+      if (name === 'prepare-scanforge-export') return encodeResult(manifest, name);
       if (name === 'read-scanforge-export') {
         const nextOffset = Math.min(input.offset + input.maxBytes, bytes.length);
         const chunk = {
@@ -163,16 +167,16 @@ function mockTools({
           base64: bytes.subarray(input.offset, nextOffset).toString('base64'),
         };
         mutateChunk?.(chunk);
-        return chunk;
+        return encodeResult(chunk, name);
       }
       if (name === 'release-scanforge-export') {
         if (failRelease) throw new Error('release failed');
-        return {
+        return encodeResult({
           ok: true,
           status: 'export-released',
           transferId: input.transferId,
           released: true,
-        };
+        }, name);
       }
       throw new Error(`Unexpected tool: ${name}`);
     },
@@ -395,20 +399,56 @@ for (const [name, options, expectedFormat, expectedBytes] of [
   });
 }
 
-test('ブラウザーダウンロード失敗時は既存transferIdを読み、別のprepareを呼ばない', async t => {
+test('ブラウザーのJSON文字列をそのまま受信してPNGを検証・解放する', async t => {
   const outputDirectory = await outputRoot(t);
-  const tools = mockTools({ status: 'download-failed' });
+  const tools = mockTools({ encodeResult: value => JSON.stringify(value) });
   const result = await receiveScanForgeExport({
     callTool: tools.callTool,
     kind: 'generated-code',
     generationId: 'generation-test',
-    preparedExport: { ...tools.manifest, status: 'download-request-failed' },
     outputDirectory,
   });
+  assert.equal(result.outcome, 'file-verified');
+  assert.equal(result.generationId, 'generation-test');
+  assert.equal(result.releaseWarning, undefined);
   assert.deepEqual(await readFile(result.file.path), png);
-  assert.ok(tools.calls.every(call => call.name !== 'prepare-scanforge-export'));
-  assert.equal(tools.calls.at(-1).name, 'release-scanforge-export');
+  assert.deepEqual(tools.calls.map(call => call.name), [
+    'prepare-scanforge-export', 'read-scanforge-export', 'release-scanforge-export',
+  ]);
 });
+
+for (const [name, encodeResult] of [
+  ['オブジェクト', value => value],
+  ['JSON文字列', value => JSON.stringify(value)],
+]) {
+  test(`ブラウザーダウンロード失敗結果の${name}から既存transferIdを読み、別のprepareを呼ばない`, async t => {
+    const outputDirectory = await outputRoot(t);
+    const tools = mockTools({ status: 'download-request-failed', encodeResult });
+    const result = await receiveScanForgeExport({
+      callTool: tools.callTool,
+      kind: 'generated-code',
+      generationId: 'generation-test',
+      preparedExport: encodeResult(tools.manifest),
+      outputDirectory,
+    });
+    assert.deepEqual(await readFile(result.file.path), png);
+    assert.equal(result.releaseWarning, undefined);
+    assert.deepEqual(tools.calls.map(call => call.name), [
+      'read-scanforge-export', 'release-scanforge-export',
+    ]);
+  });
+
+  test(`256KiBを超える成果物を${name}の複数チャンクで受信する`, async t => {
+    const outputDirectory = await outputRoot(t);
+    const largeSvg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--${'a'.repeat(600000)}--><rect width="1" height="1"/></svg>`);
+    const tools = mockTools({ format: 'svg', bytes: largeSvg, encodeResult });
+    const result = await receiveScanForgeExport({ callTool: tools.callTool, kind: 'generated-code', generationId: 'generation-test', outputDirectory });
+    assert.deepEqual(await readFile(result.file.path), largeSvg);
+    assert.equal(result.releaseWarning, undefined);
+    assert.deepEqual(tools.calls.filter(call => call.name === 'read-scanforge-export').map(call => call.input.offset), [0, 262144, 524288]);
+    assert.equal(tools.calls.at(-1).name, 'release-scanforge-export');
+  });
+}
 
 test('空白やMarkdown区切りを含む出力先でも安全なリンクを生成する', async t => {
   const root = await outputRoot(t);
@@ -437,14 +477,62 @@ test('再実行しても既存ファイルを上書きしない', async t => {
   assert.equal(await readFile(sentinel, 'utf8'), 'keep');
 });
 
-test('256KiBを超える成果物を複数チャンクで受信する', async t => {
+test('JSON文字列のSHA-256不一致を検出し、不完全ファイルを削除して解放する', async t => {
   const outputDirectory = await outputRoot(t);
-  const largeSvg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--${'a'.repeat(600000)}--><rect width="1" height="1"/></svg>`);
-  const tools = mockTools({ format: 'svg', bytes: largeSvg });
-  const result = await receiveScanForgeExport({ callTool: tools.callTool, kind: 'generated-code', generationId: 'generation-test', outputDirectory });
-  assert.deepEqual(await readFile(result.file.path), largeSvg);
-  assert.ok(tools.calls.filter(call => call.name === 'read-scanforge-export').length >= 3);
+  const tools = mockTools({
+    encodeResult: value => JSON.stringify(value),
+    mutateManifest: manifest => { manifest.artifact.sha256 = '0'.repeat(64); },
+  });
+  await assert.rejects(receiveScanForgeExport({
+    callTool: tools.callTool,
+    kind: 'generated-code',
+    generationId: 'generation-test',
+    outputDirectory,
+  }), /保存後のSHA-256が一致しません/);
+  assert.deepEqual(await readdir(outputDirectory), []);
+  assert.equal(tools.calls.at(-1).name, 'release-scanforge-export');
 });
+
+test('preparedExportの空JSON文字列を拒否し、別のprepareを呼ばない', async t => {
+  const outputDirectory = await outputRoot(t);
+  const tools = mockTools();
+  await assert.rejects(receiveScanForgeExport({
+    callTool: tools.callTool,
+    kind: 'generated-code',
+    generationId: 'generation-test',
+    preparedExport: '',
+    outputDirectory,
+  }), /Site toolの返却値が有効なJSONではありません/);
+  assert.deepEqual(tools.calls, []);
+  assert.deepEqual(await readdir(outputDirectory), []);
+});
+
+for (const phase of ['prepare', 'read', 'release']) {
+  test(`${phase}の不正なJSON文字列を成功扱いせず、取得状態に応じて後処理する`, async t => {
+    const outputDirectory = await outputRoot(t);
+    const tools = mockTools({
+      encodeResult: (value, name) => name === `${phase}-scanforge-export` ? '{"invalid":' : JSON.stringify(value),
+    });
+    const receiving = receiveScanForgeExport({
+      callTool: tools.callTool,
+      kind: 'generated-code',
+      generationId: 'generation-test',
+      outputDirectory,
+    });
+    if (phase === 'release') {
+      const result = await receiving;
+      assert.equal(result.outcome, 'file-verified');
+      assert.match(result.releaseWarning, /Site toolの返却値が有効なJSONではありません/);
+      assert.deepEqual(await readFile(result.file.path), png);
+    } else {
+      await assert.rejects(receiving, /Site toolの返却値が有効なJSONではありません/);
+      assert.deepEqual(await readdir(outputDirectory), []);
+    }
+    assert.deepEqual(tools.calls.map(call => call.name), phase === 'prepare'
+      ? ['prepare-scanforge-export']
+      : ['prepare-scanforge-export', 'read-scanforge-export', 'release-scanforge-export']);
+  });
+}
 
 const invalidCases = [
   ['保存先を抜ける名前', { mutateManifest: manifest => { manifest.artifact.fileName = '../outside.png'; } }],
@@ -506,4 +594,97 @@ test('プロジェクト内でも_local/_ai-agent/tmp外の出力先はSite tool
     outputDirectory: resolve(process.cwd(), 'web'),
   }));
   assert.equal(tools.calls.length, 0);
+});
+
+test('受信実行を強制終了しても、保存中のファイルと子フォルダーを自動削除する', async t => {
+  const outputDirectory = await outputRoot(t);
+  const sentinel = join(outputDirectory, 'keep.txt');
+  await writeFile(sentinel, 'keep');
+  const child = fork(new URL('./fixtures/webmcp-interrupted-receiver.mjs', import.meta.url), [outputDirectory], {
+    execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  const [message] = await once(child, 'message', { signal: AbortSignal.timeout(10000) });
+  assert.equal(message.offset, 262144);
+  const directories = (await readdir(outputDirectory)).filter(name => name.startsWith('scanforge-export-'));
+  assert.equal(directories.length, 1);
+  const directory = join(outputDirectory, directories[0]);
+  const [fileName] = await readdir(directory);
+  assert.equal((await readFile(join(directory, fileName))).length, 262144);
+  child.kill('SIGKILL');
+  await exited;
+  const deadline = Date.now() + 3000;
+  while ((await readdir(outputDirectory)).length > 1 && Date.now() < deadline) await delay(20);
+  assert.deepEqual(await readdir(outputDirectory), ['keep.txt']);
+  assert.equal(await readFile(sentinel, 'utf8'), 'keep');
+});
+
+test('IDを受信できず解放要求が来なくても、無通信120秒でページ側が自動解放する', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  seedGenerated('png', png);
+  const manifest = await prepareScanForgeExport({ kind: 'generated-code' });
+  t.mock.timers.tick(120000);
+  // 読み取り時の遅延削除だけでは合格しない。タイマー自身が削除していること。
+  assert.equal(releaseScanForgeExport(manifest.transferId), false);
+});
+
+test('有効な読み取りは保持期限を延長し、停止した後だけ期限切れになる', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  seedGenerated('png', png);
+  const manifest = await prepareScanForgeExport({ kind: 'generated-code' });
+  t.mock.timers.tick(119999);
+  await readScanForgeExport({ transferId: manifest.transferId, offset: 0, maxBytes: 1 });
+  t.mock.timers.tick(1);
+  await readScanForgeExport({ transferId: manifest.transferId, offset: 0, maxBytes: 1 });
+  t.mock.timers.tick(120000);
+  assert.equal(releaseScanForgeExport(manifest.transferId), false);
+});
+
+test('置換前の期限では新しい転送を削除せず、他方のkindは独立して期限切れになる', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  seedGenerated('png', png);
+  const old = await prepareScanForgeExport({ kind: 'generated-code' });
+  initializeAppState({ history: { items: historyDocument.items } });
+  const history = await prepareScanForgeExport({ kind: 'scan-history' });
+  t.mock.timers.tick(60000);
+  const current = await prepareScanForgeExport({ kind: 'generated-code' });
+  t.mock.timers.tick(60000);
+  assert.equal(releaseScanForgeExport(old.transferId), false);
+  assert.equal(releaseScanForgeExport(history.transferId), false);
+  assert.equal(releaseScanForgeExport(current.transferId), true);
+});
+
+test('タイマーの実行が遅れても、期限切れデータを読み出したり期限延長したりしない', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  seedGenerated('png', png);
+  const manifest = await prepareScanForgeExport({ kind: 'generated-code' });
+  assert.equal(manifest.idleTimeoutMs, 120000);
+  t.mock.timers.setTime(manifest.expiresAt);
+  const result = await executeReadScanForgeExport({ transferId: manifest.transferId, offset: 0, maxBytes: 1 });
+  assert.equal(result.status, 'transfer-unavailable');
+  assert.equal(releaseScanForgeExport(manifest.transferId), false);
+});
+
+test('受信失敗と解放失敗が重なっても保存プロセスが不完全ファイルを削除する', async t => {
+  const outputDirectory = await outputRoot(t);
+  const tools = mockTools({ failRelease: true, mutateChunk: chunk => { chunk.base64 = ''; } });
+  await assert.rejects(receiveScanForgeExport({
+    callTool: tools.callTool, kind: 'generated-code', generationId: 'generation-test', outputDirectory,
+  }), error => error instanceof AggregateError && error.errors.some(e => e.message === 'release failed'));
+  assert.deepEqual(await readdir(outputDirectory), []);
+});
+
+test('processグローバルがない実行環境でも受信モジュールを読み込める', async () => {
+  const moduleUrl = new URL('../scripts/tools/web/receive-scanforge-export.mjs', import.meta.url).href;
+  const child = spawn(process.execPath, ['--input-type=module', '-e',
+    `globalThis.process = undefined; await import(${JSON.stringify(moduleUrl)});`,
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let error = '';
+  child.stderr.on('data', chunk => { error += chunk; });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 0, error);
 });

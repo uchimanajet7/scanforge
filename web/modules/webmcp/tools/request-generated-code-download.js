@@ -42,7 +42,7 @@ export async function executeRequestGeneratedCodeDownload(input, options = {}) {
     }, signal);
     signal?.throwIfAborted();
     try {
-      requestPreparedScanForgeExportDownload(prepared.transferId, { signal });
+      prepared = requestPreparedScanForgeExportDownload(prepared.transferId, { signal });
       return createBrowserDownloadResult(prepared, {
         requestDispatched: true,
         manualControlLabel: '結果をダウンロード',

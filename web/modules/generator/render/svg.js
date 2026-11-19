@@ -4,6 +4,7 @@
 
 import { LOGO_DEFAULT_COLOR } from '../context.js';
 import { computeLogoMetrics } from './logo.js';
+import { buildQrTextSvg } from './qr-text.js';
 
 export function buildQrSvg({
   matrix,
@@ -16,15 +17,17 @@ export function buildQrSvg({
   transparent,
   logoAsset,
   logoEnabled = false,
+  textLayout = null,
 }) {
   const moduleCount = matrix.length;
   const totalModules = moduleCount + quietModules * 2;
   const size = totalModules * moduleSize;
+  const height = textLayout?.height ?? size;
   const parts = [];
-  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges">`);
+  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${size}" height="${height}" viewBox="0 0 ${size} ${height}" shape-rendering="crispEdges">`);
 
   if (!transparent) {
-    parts.push(`<rect width="${size}" height="${size}" fill="#FFFFFF"/>`);
+    parts.push(`<rect width="${size}" height="${height}" fill="#FFFFFF"/>`);
   }
 
   const inkColor = logoActive ? logoColor : LOGO_DEFAULT_COLOR;
@@ -52,6 +55,7 @@ export function buildQrSvg({
     parts.push(`<image href="${logoAsset.dataUrl}" xlink:href="${logoAsset.dataUrl}" x="${formatSvgNumber(metrics.imageX)}" y="${formatSvgNumber(metrics.imageY)}" width="${formatSvgNumber(metrics.drawWidth)}" height="${formatSvgNumber(metrics.drawHeight)}" clip-path="url(#${clipId})" preserveAspectRatio="xMidYMid meet"/>`);
   }
 
+  parts.push(buildQrTextSvg(textLayout));
   parts.push('</svg>');
   return parts.join('');
 }

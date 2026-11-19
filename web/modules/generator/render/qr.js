@@ -13,6 +13,7 @@ import {
 import { formatHex } from '../logo/manager.js';
 import { applyLogoOverlay } from './logo.js';
 import { buildQrSvg } from './svg.js';
+import { createQrTextLayout, drawQrText } from './qr-text.js';
 
 export async function renderQrCode({
   text,
@@ -33,8 +34,7 @@ export async function renderQrCode({
     bcid: toBwipFormat('qr_code'),
     text,
     scale: 1,
-    includetext: includeText,
-    textxalign: 'center',
+    includetext: false,
     paddingwidth: quietModules,
     paddingheight: quietModules,
     eclevel: 'H',
@@ -57,6 +57,8 @@ export async function renderQrCode({
   const structuralColor = logoActive ? formatHex(logoStructuralColor) : LOGO_DEFAULT_COLOR;
   const structuralContrastValue = logoActive ? logoStructuralContrast : null;
   const structuralBlendValue = logoActive ? logoStructuralBlend : null;
+  const size = (moduleCount + quietModules * 2) * scale;
+  const textLayout = includeText ? createQrTextLayout(text, size) : null;
 
   const canvas = drawQrCanvas({
     matrix,
@@ -67,11 +69,13 @@ export async function renderQrCode({
     logoColor: dataColor,
     structuralColor,
     transparent,
+    textLayout,
   });
 
   if (logoEnabled && logoAsset) {
     applyLogoOverlay(canvas, logoAsset);
   }
+  drawQrText(canvas, textLayout);
 
   const svgText = buildQrSvg({
     matrix,
@@ -84,6 +88,7 @@ export async function renderQrCode({
     transparent,
     logoEnabled,
     logoAsset: logoEnabled ? logoAsset : null,
+    textLayout,
   });
 
   let pngBlob = null;
@@ -199,13 +204,14 @@ function drawQrCanvas({
   logoColor,
   structuralColor,
   transparent,
+  textLayout,
 }) {
   const moduleCount = matrix.length;
   const totalModules = moduleCount + quietModules * 2;
   const size = totalModules * moduleSize;
   const canvas = document.createElement('canvas');
   canvas.width = size;
-  canvas.height = size;
+  canvas.height = textLayout?.height ?? size;
   const context = canvas.getContext('2d');
   if (!context) {
     throw new Error('canvas-context-unavailable');
@@ -213,9 +219,9 @@ function drawQrCanvas({
   context.imageSmoothingEnabled = false;
   if (!transparent) {
     context.fillStyle = '#FFFFFF';
-    context.fillRect(0, 0, size, size);
+    context.fillRect(0, 0, size, canvas.height);
   } else {
-    context.clearRect(0, 0, size, size);
+    context.clearRect(0, 0, size, canvas.height);
   }
 
   const inkColor = logoActive ? logoColor : LOGO_DEFAULT_COLOR;

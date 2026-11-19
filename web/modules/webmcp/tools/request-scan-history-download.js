@@ -36,7 +36,7 @@ export async function executeRequestScanHistoryDownload(input, options = {}) {
     prepared = await prepareScanForgeExport({ kind: 'scan-history' }, signal);
     signal?.throwIfAborted();
     try {
-      requestPreparedScanForgeExportDownload(prepared.transferId, { signal });
+      prepared = requestPreparedScanForgeExportDownload(prepared.transferId, { signal });
       return createBrowserDownloadResult(prepared, {
         requestDispatched: true,
         manualControlLabel: '履歴を書き出す',

@@ -3,7 +3,7 @@
 ## ドキュメント情報
 
 - 対象: ScanForge WebUI の恒久的な WebMCP 製品契約
-- 最終更新日: 2026-09-06 JST
+- 最終更新日: 2026-11-19 JST
 - 状態: 確定
 - 人向け機能仕様: `docs/SPEC.md`
 - 開発・確認手順: `docs/WEB_DEV_GUIDE.md`
@@ -59,7 +59,7 @@ WebMCP が扱う操作は次の10件である。
 - API がない環境では登録を省略し、通常画面を変更せず起動を継続する。
 - 宣言型WebMCP、polyfill、MCP SDK、追加パッケージ、ビルド工程を導入しない。
 - `exposedTo` は指定せず、同一オリジンの既定境界を維持する。
-- top-level document だけで登録する。
+- top-level document に限定せず、`document.modelContext.registerTool` が関数として存在する document で登録を試みる。
 
 ### 3.2 登録と実行のキャンセル
 
@@ -72,8 +72,8 @@ WebMCP が扱う操作は次の10件である。
 
 ### 3.3 annotations
 
-- `get-scan-history` と `read-scanforge-export` は `readOnlyHint: true` とする。
-- 残り8件は画面、プレビュー、カメラ、ブラウザーダウンロード要求、またはページ内の成果物保持状態を変更するため `readOnlyHint: false` とする。
+- `get-scan-history` は `readOnlyHint: true` とする。
+- 残り9件は画面、プレビュー、カメラ、ブラウザーダウンロード要求、またはページ内の成果物保持状態を変更するため `readOnlyHint: false` とする。`read-scanforge-export` は有効な読み取りのたびに成果物の保持期限をその時点から120秒後に更新する。
 - 外部入力由来の文字列または成果物バイト列を返す `scan-current-frame`、`get-scan-history`、`read-scanforge-export` は `untrustedContentHint: true` とする。
 
 ### 3.4 共通入力と失敗
@@ -96,7 +96,7 @@ WebMCP が扱う操作は次の10件である。
 | `get-scan-history` | 保存済み履歴を限定件数読む | true | true |
 | `request-scan-history-download` | 履歴JSONのブラウザーダウンロードを明示時だけ要求 | false | false |
 | `prepare-scanforge-export` | 直接受信用の不変スナップショットを準備 | false | false |
-| `read-scanforge-export` | 準備済み成果物を分割して読む | true | true |
+| `read-scanforge-export` | 準備済み成果物を分割して読み、保持期限を更新する | false | true |
 | `release-scanforge-export` | 準備済み成果物を解放 | false | false |
 
 ## 5. 生成と生成結果の識別
@@ -145,7 +145,7 @@ WebMCP が扱う操作は次の10件である。
 }
 ```
 
-`kind` は `generated-code` または `scan-history`。`scan-history` に `generationId` は指定しない。
+`kind` は `generated-code` または `scan-history`。`generationId` は `generated-code` の任意項目である。`scan-history` と `generationId` の組み合わせは入力スキーマと実行時の両方で拒否する。
 
 生成結果はPNGまたはSVG、履歴は既存の全履歴書き出しと同じJSONを、準備時点の不変 `Blob` として保持する。成功結果は本文を含めず、次のmanifestを返す。
 
@@ -213,6 +213,9 @@ WebMCP が扱う操作は次の10件である。
 - 同じkindを新しく準備すると、そのkindの旧 `transferId` は無効になる。他方のkindには影響しない。
 - 保持対象は準備時のBlobであり、その後に画面の生成結果や履歴が変わっても内容は変わらない。
 - 受信完了、検証失敗、キャンセルのいずれでも `release-scanforge-export` を呼ぶ。
+- 呼び出し元の実行終了やID返却の中断で解放要求が届かない場合にも備え、準備または最後の有効な読み取りから120秒間通信がなければ、ページ自身が保持データを解放する。
+- manifestとチャンク結果は `idleTimeoutMs`（120000）と `expiresAt`（Unix時刻のミリ秒）を返す。有効な読み取りとブラウザーダウンロード要求は保持期限を更新する。期限切れのIDは `transfer-unavailable` とし、暗黙の再準備は行わない。
+- 解放タイマーは置換・明示解放時に解除する。ページが休止してタイマー実行が遅れた場合も、再開後の期限切れIDの読み取りを拒否して保持データを削除する。OS休止中の実時間どおりの実行や物理メモリー回収時刻は保証しない。
 
 ### 6.5 ローカル受信と会話への提示
 
@@ -220,10 +223,14 @@ ScanForge同梱の `scripts/tools/web/receive-scanforge-export.mjs` を、Site t
 
 受信側は次を満たす。
 
+- `callTool` の戻り値と `preparedExport` は、tool結果のオブジェクトまたはそのJSON文字列を受け付ける。文字列は受信モジュール内で解析してから、同じ検証へ渡す。
+- 不正なJSONは成功扱いしない。`transferId` を取得済みの場合は、解析失敗時にも不完全ファイルを削除して解放を試みる。解放結果の解析だけが失敗した場合は、検証済みファイルを維持して解放警告を返す。
 - 出力先はScanForge内の `_local/_ai-agent/tmp/` 以下を絶対パスで明示する。
 - `prepare` → 全 `read` → 保存・検証 → `release` を実行する。
 - ブラウザーダウンロード失敗から移る場合は、ダウンロードtoolの結果を `preparedExport` として渡し、別の `prepare` で同一成果物を置換しない。
 - 既存ファイルを上書きせず、失敗時は今回作成した不完全ファイルだけを削除する。
+- 保存は短命なローカルNode.js子プロセスが担当し、受信側とIPCで接続する。受信側の `finally` が実行されない終了でも、IPC切断または120秒の無通信で今回の `.part` ファイルと空の保存用子フォルダーを削除し、自身も終了する。ブラウザー操作やネットワーク通信を子プロセスへ移さない。
+- 保存中は `.part` とし、全チャンク受信後の検証に通ったファイルだけを完成名で確定する。通常の完了・失敗でも保存プロセスの終了を待つ。受信の実行環境そのものが終了した場合、ページ側の解放は上記の保持期限で行う。
 - PNGは検証済み実ファイルを画像として会話へ埋め込み、同じファイルへのリンクも返す。
 - SVGと履歴JSONは検証済み実ファイルへのリンクを返す。
 
@@ -235,7 +242,7 @@ ScanForge同梱の `scripts/tools/web/receive-scanforge-export.mjs` を、Site t
 
 1. 現在の生成結果を不変スナップショットとして準備する。
 2. そのスナップショットと同じBlob・ファイル名で、通常画面と同じダウンロード処理を自動で1回呼ぶ。
-3. スナップショットは解放せず、結果へ `transferId` を返す。
+3. スナップショットは保持期限まで保持し、結果へ `transferId` を返す。
 4. 同期呼び出しが例外になっても、準備済みスナップショットを保持して直接受信を可能にする。
 
 ### 7.2 `request-scan-history-download`
@@ -282,7 +289,7 @@ ScanForge同梱の `scripts/tools/web/receive-scanforge-export.mjs` を、Site t
 }
 ```
 
-同期呼び出しが例外になった場合は `status: "download-request-failed"`、`requestDispatched: false` とし、同じ `transferId` と直接受信情報を返す。同期要求後にブラウザーが停止した場合、tool結果は遡って変わらないため、ブラウザーまたは利用者からの報告を根拠に同じ `transferId` を直接受信する。
+同期呼び出しが例外になった場合は `status: "download-request-failed"`、`requestDispatched: false` とし、同じ `transferId` と直接受信情報を返す。要求後にブラウザーがダウンロードを停止してもtoolの返却結果は変わらない。ブラウザーまたは利用者が停止・取消を報告した場合は、ダウンロードtoolが返した同じ `transferId` を `read-scanforge-export` に渡し、受信後に `release-scanforge-export` で解放する。
 
 次の行為は禁止する。
 

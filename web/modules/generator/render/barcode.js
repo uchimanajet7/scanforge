@@ -6,6 +6,9 @@ import { toBwipFormat } from '../../data/formats/catalog.js';
 import { LOGO_DEFAULT_COLOR } from '../context.js';
 import { logger } from '../feedback.js';
 
+// bwip-js の余白はポイント単位で、Data Matrix の1セルは等倍で2ポイント。
+const DATA_MATRIX_POINTS_PER_MODULE = 2;
+
 export function ensureBwipReady() {
   if (window?.bwipjs) {
     return true;
@@ -24,14 +27,15 @@ export async function renderGenericBarcode({
   targetSizePx,
 }) {
   const bwipFormat = toBwipFormat(formatKey);
+  const isDataMatrix = bwipFormat === 'datamatrix';
+  const paddingPoints = isDataMatrix ? quietModules * DATA_MATRIX_POINTS_PER_MODULE : quietModules;
   const baseOptions = {
     bcid: bwipFormat,
     text,
-    scale: 1,
     includetext: includeText,
     textxalign: 'center',
-    paddingwidth: quietModules,
-    paddingheight: quietModules,
+    paddingwidth: paddingPoints,
+    paddingheight: paddingPoints,
   };
 
   if (!transparent) {
@@ -39,18 +43,15 @@ export async function renderGenericBarcode({
   }
 
   const baseCanvas = document.createElement('canvas');
-  await window.bwipjs.toCanvas(baseCanvas, baseOptions);
+  // bwip-js は設定に軸ごとの倍率を書き込むため、描画ごとに独立した設定を渡す。
+  await window.bwipjs.toCanvas(baseCanvas, { ...baseOptions, scale: 1 });
 
   const baseWidth = Math.max(1, baseCanvas.width);
-  const scale = Math.max(1, Math.min(10, Math.round(targetSizePx / baseWidth)));
-
-  const finalOptions = {
-    ...baseOptions,
-    scale,
-  };
+  const nearestScale = Math.max(1, Math.round(targetSizePx / baseWidth));
+  const scale = isDataMatrix ? nearestScale : Math.min(10, nearestScale);
 
   const previewCanvas = document.createElement('canvas');
-  await window.bwipjs.toCanvas(previewCanvas, finalOptions);
+  await window.bwipjs.toCanvas(previewCanvas, { ...baseOptions, scale });
 
   const meta = {
     mode: '通常モード',
@@ -79,7 +80,7 @@ export async function renderGenericBarcode({
   };
 
   if (output === 'svg') {
-    result.svgText = window.bwipjs.toSVG(finalOptions);
+    result.svgText = window.bwipjs.toSVG({ ...baseOptions, scale });
   } else {
     result.pngBlob = await new Promise(resolve => {
       previewCanvas.toBlob(blob => resolve(blob), 'image/png');

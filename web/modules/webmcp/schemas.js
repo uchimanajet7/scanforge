@@ -61,7 +61,7 @@ const WEBMCP_TOOL_DEFINITIONS = deepFreeze([
   {
     name: 'request-generated-code-download',
     title: '生成結果のダウンロードを開始',
-    description: 'ブラウザーのダウンロード一覧への保存が明示された場合に、現在の生成結果を画面ボタンと同じ製品処理で自動要求します。要求前に同一成果物をtransferId付きで保持します。ブラウザーまたは利用者が失敗を報告した場合は、このtoolを繰り返さずread-scanforge-exportで同じ成果物を直接受信し、release-scanforge-exportで解放します。通常DOM操作へ切り替えず、画面ボタンは直接受信も利用できない場合だけ使います。結果は保存完了を保証しません。',
+    description: 'ブラウザーのダウンロード一覧への保存が明示された場合に、現在の生成結果を画面ボタンと同じ製品処理で自動要求します。要求前に同一成果物をtransferId付きで保持します。ブラウザーまたは利用者が停止・取消・失敗を報告した場合は、このtoolを繰り返さず、返却した同じtransferIdをread-scanforge-exportに渡し、受信後にrelease-scanforge-exportで解放します。通常DOM操作へ切り替えず、画面ボタンは直接受信も利用できない場合だけ使います。結果は保存完了を保証しません。',
     annotations: {
       readOnlyHint: false,
       untrustedContentHint: false,
@@ -146,7 +146,7 @@ const WEBMCP_TOOL_DEFINITIONS = deepFreeze([
   {
     name: 'request-scan-history-download',
     title: 'スキャン履歴のダウンロードを開始',
-    description: 'ブラウザーのダウンロード一覧への保存が明示された場合に、全スキャン履歴JSONを画面ボタンと同じ製品処理で自動要求します。要求前に同一成果物をtransferId付きで保持します。ブラウザーまたは利用者が失敗を報告した場合は、このtoolを繰り返さずread-scanforge-exportで同じJSONを直接受信し、release-scanforge-exportで解放します。通常DOM操作へ切り替えず、画面ボタンは直接受信も利用できない場合だけ使います。履歴と順序は変更せず、結果は保存完了を保証しません。',
+    description: 'ブラウザーのダウンロード一覧への保存が明示された場合に、全スキャン履歴JSONを画面ボタンと同じ製品処理で自動要求します。要求前に同一成果物をtransferId付きで保持します。ブラウザーまたは利用者が停止・取消・失敗を報告した場合は、このtoolを繰り返さず、返却した同じtransferIdをread-scanforge-exportに渡し、受信後にrelease-scanforge-exportで解放します。通常DOM操作へ切り替えず、画面ボタンは直接受信も利用できない場合だけ使います。履歴と順序は変更せず、結果は保存完了を保証しません。',
     annotations: {
       readOnlyHint: false,
       untrustedContentHint: false,
@@ -160,7 +160,7 @@ const WEBMCP_TOOL_DEFINITIONS = deepFreeze([
   {
     name: 'prepare-scanforge-export',
     title: '成果物の直接受信を準備',
-    description: '生成結果を会話で受け取る場合、履歴JSONをファイルとして受け取る場合、またはブラウザーダウンロード失敗後の直接受信に使います。PNG、SVG、履歴JSONのいずれか1ファイルを不変スナップショットとして準備し、transferId、ファイル名、MIME型、バイト数、SHA-256を返します。ブラウザーダウンロードや画面操作は行いません。生成直後はgenerate-codeが返したgenerationIdを指定します。',
+    description: '生成結果（PNGまたはSVG）や履歴JSONを会話で直接受信するため、1ファイルを不変スナップショットとして準備します。生成直後はgenerate-codeが返したgenerationIdを指定します。transferId、ファイル名、MIME型、バイト数、SHA-256、保持期限expiresAtを返します。無通信120秒で自動解放されるため続けて読み取ります。ブラウザーダウンロードや画面操作は行いません。ダウンロードの停止・取消・失敗が報告された場合は再準備せず、ダウンロードtoolが返した同じtransferIdをread-scanforge-exportに渡し、受信後にrelease-scanforge-exportで解放します。',
     annotations: {
       readOnlyHint: false,
       untrustedContentHint: false,
@@ -182,14 +182,16 @@ const WEBMCP_TOOL_DEFINITIONS = deepFreeze([
           description: 'kindがgenerated-codeの場合に、generate-codeの結果と同じ生成結果を固定する識別子。省略時は現在の画面プレビューを使用します。',
         },
       },
+      if: { properties: { kind: { const: 'scan-history' } } },
+      then: { properties: { generationId: false } },
     },
   },
   {
     name: 'read-scanforge-export',
     title: '準備済み成果物を読み取る',
-    description: 'prepare-scanforge-exportまたはダウンロードtoolが保持した成果物を、指定範囲のbase64として返します。同じJavaScript実行環境で各範囲を復号して順番にファイルへ保存し、バイト数とSHA-256を準備結果と照合します。base64をモデルの文章として転記しません。完了後はrelease-scanforge-exportを必ず呼びます。',
+    description: 'prepare-scanforge-exportまたはダウンロードtoolが保持した成果物を、指定範囲のbase64として返します。同じJavaScript実行環境で各範囲を復号して順番にファイルへ保存し、バイト数とSHA-256を準備結果と照合します。有効な読み取りから120秒後まで保持期限を更新します。期限切れはtransfer-unavailableです。base64をモデルの文章として転記しません。完了後はrelease-scanforge-exportを必ず呼びます。',
     annotations: {
-      readOnlyHint: true,
+      readOnlyHint: false,
       untrustedContentHint: true,
     },
     inputSchema: {

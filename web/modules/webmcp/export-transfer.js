@@ -6,10 +6,19 @@
 import { downloadBlob as defaultDownloadBlob, generateId } from '../core/utils.js';
 import { createHistoryJsonArtifact } from '../data/history/download.js';
 import { createCurrentPreviewArtifact } from '../generator/actions/download-current-preview.js';
+import { EXPORT_IDLE_TIMEOUT_MS } from './transfer-policy.js';
 
 const EXPORT_KINDS = Object.freeze(['generated-code', 'scan-history']);
 const MAX_EXPORT_CHUNK_BYTES = 256 * 1024;
 const preparedExports = new Map();
+
+function renewPreparedExport(record) {
+  clearTimeout(record.expiryTimer);
+  record.expiresAt = Date.now() + EXPORT_IDLE_TIMEOUT_MS;
+  const { transferId } = record;
+  record.expiryTimer = setTimeout(() => releaseScanForgeExport(transferId), EXPORT_IDLE_TIMEOUT_MS);
+  record.expiryTimer.unref?.();
+}
 
 function createExportError(code, message) {
   const error = new Error(message);
@@ -39,6 +48,8 @@ function createPublicManifest(record, status = 'export-prepared') {
     status,
     transferId: record.transferId,
     kind: record.kind,
+    idleTimeoutMs: EXPORT_IDLE_TIMEOUT_MS,
+    expiresAt: record.expiresAt,
     artifact: { ...record.artifactMetadata },
   };
   if (record.generationId) {
@@ -50,6 +61,10 @@ function createPublicManifest(record, status = 'export-prepared') {
 function findPreparedExport(transferId) {
   for (const record of preparedExports.values()) {
     if (record.transferId === transferId) {
+      if (Date.now() >= record.expiresAt) {
+        releaseScanForgeExport(transferId);
+        break;
+      }
       return record;
     }
   }
@@ -105,7 +120,10 @@ export async function prepareScanForgeExport({ kind, generationId = null }, sign
     artifact,
     artifactMetadata,
   };
+  const previous = preparedExports.get(kind);
+  if (previous) releaseScanForgeExport(previous.transferId);
   preparedExports.set(kind, record);
+  renewPreparedExport(record);
   return createPublicManifest(record);
 }
 
@@ -125,12 +143,15 @@ export async function readScanForgeExport({ transferId, offset, maxBytes }, sign
   for (let index = 0; index < bytes.length; index += 32768) {
     binary += String.fromCharCode(...bytes.subarray(index, index + 32768));
   }
+  renewPreparedExport(record);
 
   const result = {
     ok: true,
     status: 'export-chunk',
     transferId,
     kind: record.kind,
+    idleTimeoutMs: EXPORT_IDLE_TIMEOUT_MS,
+    expiresAt: record.expiresAt,
     offset,
     nextOffset,
     eof: nextOffset === blob.size,
@@ -154,6 +175,8 @@ export function createBrowserDownloadResult(prepared, {
     saveCompletion: 'not-observable',
     transferId: prepared.transferId,
     kind: prepared.kind,
+    idleTimeoutMs: prepared.idleTimeoutMs,
+    expiresAt: prepared.expiresAt,
     artifact: { ...prepared.artifact },
     fallback: {
       webMcpDirectTransfer: {
@@ -177,6 +200,7 @@ export function createBrowserDownloadResult(prepared, {
 export function releaseScanForgeExport(transferId) {
   for (const [kind, record] of preparedExports.entries()) {
     if (record.transferId === transferId) {
+      clearTimeout(record.expiryTimer);
       preparedExports.delete(kind);
       return true;
     }
@@ -192,6 +216,7 @@ export function requestPreparedScanForgeExportDownload(
   const record = findPreparedExport(transferId);
   downloadBlob(record.artifact.blob, record.artifact.fileName);
   throwIfAborted(signal);
+  renewPreparedExport(record);
   return createPublicManifest(record, 'download-requested');
 }
 

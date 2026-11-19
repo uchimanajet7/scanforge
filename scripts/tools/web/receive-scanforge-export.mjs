@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, open, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { mkdir, readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32 } from 'node:zlib';
+import { createExportWriter } from './scanforge-export-writer.mjs';
 
 const CHUNK_BYTES = 256 * 1024;
 const PROJECT_AGENT_TMP = resolve(
@@ -30,6 +31,13 @@ function isWithinProjectAgentTmp(path) {
 }
 
 function unwrapToolResult(value) {
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      throw new Error('Site toolの返却値が有効なJSONではありません');
+    }
+  }
   return value?.result && typeof value.result === 'object' ? value.result : value;
 }
 
@@ -40,8 +48,7 @@ function validateSafeFileName(fileName, format) {
     && fileName.toLowerCase().endsWith(`.${format}`);
 }
 
-function validateManifest(rawResult, { kind, generationId }) {
-  const result = unwrapToolResult(rawResult);
+function validateManifest(result, { kind, generationId }) {
   requireValue(
     ['export-prepared', 'download-requested', 'download-request-failed'].includes(result?.status),
     'ScanForgeの成果物準備結果ではありません',
@@ -77,8 +84,7 @@ function validateManifest(rawResult, { kind, generationId }) {
   return result;
 }
 
-function validateChunk(rawChunk, manifest, offset) {
-  const chunk = unwrapToolResult(rawChunk);
+function validateChunk(chunk, manifest, offset) {
   const artifact = manifest.artifact;
   requireValue(chunk?.ok === true && chunk.status === 'export-chunk', '成果物チャンクの結果ではありません');
   requireValue(chunk.transferId === manifest.transferId && chunk.kind === manifest.kind, '成果物チャンクの識別子が一致しません');
@@ -177,6 +183,7 @@ function createExportMarkdown(file) {
 
 /**
  * 公開Site toolsの成果物をモデルへ転記せず、同じ実行環境で保存・検証する。
+ * callToolの戻り値とpreparedExportは、オブジェクトまたはそのJSON文字列を受け付ける。
  * preparedExportを渡す場合は、失敗したブラウザーダウンロードと同じtransferIdを読む。
  */
 export async function receiveScanForgeExport({
@@ -203,9 +210,9 @@ export async function receiveScanForgeExport({
   let directory;
   let result;
   let failure;
-  const createdFiles = [];
+  let writer;
   try {
-    const prepared = preparedExport || await callTool('prepare-scanforge-export', {
+    const prepared = preparedExport ?? await callTool('prepare-scanforge-export', {
       kind,
       ...(generationId ? { generationId } : {}),
     });
@@ -214,29 +221,24 @@ export async function receiveScanForgeExport({
     await mkdir(outputDirectory, { recursive: true });
     const realOutputDirectory = await realpath(outputDirectory);
     requireValue(isWithinProjectAgentTmp(realOutputDirectory), '出力先がScanForgeの許可領域外を参照しています');
-    directory = await mkdtemp(join(realOutputDirectory, 'scanforge-export-'));
     const artifact = manifest.artifact;
-    const path = join(directory, artifact.fileName);
-    const file = await open(path, 'wx', 0o600);
-    createdFiles.push(path);
-    try {
-      let offset = 0;
-      while (offset < artifact.byteLength) {
-        const chunk = await callTool('read-scanforge-export', {
-          transferId: manifest.transferId,
-          offset,
-          maxBytes: CHUNK_BYTES,
-        });
-        const bytes = validateChunk(chunk, manifest, offset);
-        await file.writeFile(bytes);
-        offset = unwrapToolResult(chunk).nextOffset;
-      }
-    } finally {
-      await file.close();
+    writer = createExportWriter();
+    const pending = await writer.initialize(realOutputDirectory, artifact.fileName);
+    directory = pending.directory;
+    let offset = 0;
+    while (offset < artifact.byteLength) {
+      const chunk = unwrapToolResult(await writer.guard(callTool('read-scanforge-export', {
+        transferId: manifest.transferId,
+        offset,
+        maxBytes: CHUNK_BYTES,
+      })));
+      const bytes = validateChunk(chunk, manifest, offset);
+      await writer.append(bytes);
+      offset = chunk.nextOffset;
     }
-
-    validateFile(await readFile(path), artifact);
-    const saved = { ...artifact, path };
+    await writer.finish();
+    validateFile(await writer.guard(readFile(pending.path)), artifact);
+    const saved = { ...artifact, ...(await writer.commit()) };
     result = {
       outcome: 'file-verified',
       transferId: manifest.transferId,
@@ -248,15 +250,8 @@ export async function receiveScanForgeExport({
     };
   } catch (error) {
     failure = error;
-    const cleanupErrors = [];
-    for (const path of createdFiles) {
-      try { await unlink(path); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-    }
-    if (directory) {
-      try { await rmdir(directory); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-    }
-    if (cleanupErrors.length) {
-      failure = new AggregateError([error, ...cleanupErrors], '成果物の取得に失敗し、不完全ファイルの削除も完了していません');
+    try { await writer?.cancel(); } catch (cleanupError) {
+      failure = new AggregateError([error, cleanupError], '成果物の取得に失敗し、不完全ファイルの削除も完了していません');
     }
   } finally {
     if (typeof manifest?.transferId === 'string' && manifest.transferId) {
